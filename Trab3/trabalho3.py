@@ -298,15 +298,6 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
 
-        status_group = QGroupBox("Status")
-        status_layout = QVBoxLayout()
-        self.lbl_b0207 = QLabel("b0207: nao carregado")
-        self.lbl_b0309 = QLabel("b0309: nao carregado")
-        status_layout.addWidget(self.lbl_b0207)
-        status_layout.addWidget(self.lbl_b0309)
-        status_group.setLayout(status_layout)
-        layout.addWidget(status_group)
-
         ops_group = QGroupBox("Operacoes")
         ops_layout = QVBoxLayout()
 
@@ -368,35 +359,22 @@ class MainWindow(QMainWindow):
                 self.procs[name] = proc
             except Exception as e:
                 self.txt_output.append(f"Erro ao carregar {name}: {e}")
-        self._update_status()
-
-    def _update_status(self):
-        for name in ["b0207", "b0309"]:
-            lbl = self.lbl_b0207 if name == "b0207" else self.lbl_b0309
-            if name in self.procs:
-                s = self.procs[name].volume.shape
-                lbl.setText(f"{name}: {s[0]} fatias, {s[1]}x{s[2]} voxels [OK]")
-                lbl.setStyleSheet("color: green")
-            else:
-                lbl.setText(f"{name}: nao encontrado")
-                lbl.setStyleSheet("color: red")
 
     def _reprerocess(self):
         for name, proc in self.procs.items():
             proc.preprocess()
-        self._update_status()
         self.txt_output.append("Pre-processamento reaplicado em ambas as raizes.")
 
     def _show_dvr(self, name):
         proc = self.procs.get(name)
         if proc is None:
             return
-        # DVR do volume mascarado: raiz = pixels escuros
-        # Opacity invertida: pixels escuros (raiz) = opacos, claros = transparentes
         grid = proc.to_imagedata()
         pl = pv.Plotter(title=f"DVR - {name}")
-        pl.add_volume(grid, scalars="values", opacity="linear_r",
-                      shade=True, cmap="bone_r",
+        pl.set_background('black')
+        pl.add_volume(grid, scalars="values",
+                      opacity=[0, 0.5, 1, 0.3, 100, 0.6, 255, 0.9],
+                      shade=False, cmap="gray",
                       clim=[0, int(proc.volume.max())])
         pl.show()
 
@@ -434,12 +412,15 @@ class MainWindow(QMainWindow):
         pl = pv.Plotter(shape=(1, 2), border=False,
                         title=f"DVR vs Iso - {name}")
         pl.subplot(0, 0)
-        pl.add_text("DVR", font_size=12)
-        pl.add_volume(grid, scalars="values", opacity="linear_r",
-                      shade=True, cmap="bone_r",
+        pl.set_background('black')
+        pl.add_text("DVR", font_size=12, color='white')
+        pl.add_volume(grid, scalars="values",
+                      opacity=[0, 0.05, 1, 0.3, 100, 0.6, 255, 0.9],
+                      shade=False, cmap="gray",
                       clim=[0, int(proc.volume.max())])
         pl.subplot(0, 1)
-        pl.add_text("Isosuperficie", font_size=12)
+        pl.set_background('white')
+        pl.add_text("Isosuperficie", font_size=12, color='black')
         pl.add_mesh(iso, color="tan", smooth_shading=True)
         pl.link_views()
         pl.show()
@@ -467,10 +448,7 @@ class MainWindow(QMainWindow):
         self.txt_output.append(text)
         if len(self.procs) == 2:
             other = "b0309" if name == "b0207" else "b0207"
-            if other in self.procs:
-                self.txt_output.append(f"\n(Use 'd) Calcular Metricas' -> '{other}' "
-                                       f"para comparar as duas raizes.)")
-
+            
 
 def main():
     app = QApplication(sys.argv)
