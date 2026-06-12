@@ -4,13 +4,18 @@ import glob
 import numpy as np
 import pyvista as pv
 from PIL import Image
-from skimage import morphology
+from skimage import morphology, filters
+from skimage.measure import label
 from scipy import ndimage
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
-                              QHBoxLayout, QPushButton, QComboBox, QLabel,
-                              QTextEdit, QGroupBox, QFileDialog,
-                              QSpinBox, QDoubleSpinBox, QMessageBox, QScrollArea)
+                              QHBoxLayout, QPushButton, QLabel, QTextEdit,
+                              QGroupBox, QMenu, QGridLayout)
 from PyQt5.QtCore import Qt
+#VAMOOOOOOOOOOOOOOOOOOOOOOO
+# Parameters internos
+SMOOTH_ITER = 30
+DECIMATE_RATIO = 0.5
+BORDER_PX = 60
 
 
 class VolumeProcessor:
@@ -18,13 +23,15 @@ class VolumeProcessor:
     def __init__(self):
         self.volume_raw = None
         self.volume = None
+        self.binary = None
+        self.threshold_value = None
         self.name = ""
         self.spacing = (1.0, 1.0, 1.0)
 
     def load(self, folder_path):
         files = sorted(glob.glob(os.path.join(folder_path, "*.png")))
         if not files:
-            raise FileNotFoundError(f"Nenhuma imagem PNG encontrada em {folder_path}")
+            raise FileNotFoundError(f"Nenhuma imagem PNG em {folder_path}")
         slices = []
         for f in files:
             img = Image.open(f).convert('L')
@@ -34,14 +41,84 @@ class VolumeProcessor:
         self.name = os.path.basename(os.path.normpath(folder_path))
         return self.volume
 
-    def preprocess(self, border_px=10, threshold=15):
+    def preprocess(self):
         vol = self.volume_raw.copy()
-        if border_px > 0:
-            h, w = vol.shape[1], vol.shape[2]
-            if border_px < h // 2 and border_px < w // 2:
-                vol = vol[:, border_px:h - border_px, border_px:w - border_px]
-        mask = vol > threshold
-        coords = np.argwhere(mask)
+
+        from skimage.filters import gaussian
+        vol_smooth = gaussian(vol.astype(np.float32), sigma=1.0)
+
+        # ----------------------------------------------------------------
+        # CONVENCAO CORRETA (confirmada pela imagem real):
+        #   - Fundo/gel   = pixels CLAROS (alta intensidade)
+        #   - Raiz        = pixels ESCUROS (baixa intensidade)
+        #
+        # O volume mascarado tem pixels=0 fora do cilindro.
+        # Dentro do cilindro: fundo claro (~200-255), raiz escura (~20-100)
+        #
+        # Estrategia:
+        #   1. Pega pixels NAO-ZERO dentro do cilindro para calcular threshold
+        #   2. Otsu separa escuro (raiz) de claro (fundo)
+        #   3. binary_mask = pixels ABAIXO do threshold
+        # ----------------------------------------------------------------
+        z, h, w = vol.shape
+        Y, X = np.ogrid[:h, :w]
+        center_h, center_w = h // 2, w // 2
+        radius = min(center_h, center_w) - BORDER_PX
+        mask_cylinder = (Y - center_h)**2 + (X - center_w)**2 <= radius**2
+
+        # Pixels dentro do cilindro E nao-zero (ignora borda preta do scanner)
+        inside_mask = np.zeros((z, h, w), dtype=bool)
+        inside_mask[:, mask_cylinder] = True
+        pixels_inside = vol_smooth[inside_mask & (vol_smooth > 0)]
+
+        if len(pixels_inside) == 0:
+            # fallback: usa todos os pixels nao-zero
+            pixels_inside = vol_smooth[vol_smooth > 0].ravel()
+
+        # Otsu sobre pixels dentro do cilindro
+        t_otsu = float(filters.threshold_otsu(pixels_inside))
+        self.threshold_value = t_otsu
+
+        # Raiz = escura = abaixo do Otsu
+        # Exclui pixels = 0 (fora do scanner / fundo externo)
+        binary_mask = (vol_smooth > 0) & (vol_smooth < t_otsu)
+
+        # Aplica mascara cilindrica
+        binary_mask[:, ~mask_cylinder] = False
+
+        # Remove ruido pequeno (particulas de solo, artefatos)
+        min_size = max(100, int(binary_mask.sum() * 0.001))
+        binary_mask = morphology.remove_small_objects(binary_mask, min_size=min_size)
+
+        # Closing leve para fechar lacunas finas dentro dos ramos
+        binary_mask = morphology.closing(binary_mask, morphology.ball(1))
+
+        # fill_holes fatia por fatia (2D) — nunca em 3D
+        filled = np.zeros_like(binary_mask)
+        for i in range(binary_mask.shape[0]):
+            filled[i] = ndimage.binary_fill_holes(binary_mask[i])
+        binary_mask = filled
+
+        # Mantém componentes com pelo menos 3% do tamanho do maior
+        # (ramos finos podem ser bem menores que o corpo principal)
+        labels = label(binary_mask)
+        if labels.max() > 0:
+            tamanhos = np.bincount(labels.flat)
+            tamanhos[0] = 0
+            max_size = tamanhos.max()
+            valid = np.where(tamanhos >= max_size * 0.03)[0]
+            binary_mask = np.isin(labels, valid)
+
+        self.binary = binary_mask
+        vol[~self.binary] = 0
+
+        # Debug: imprime informacoes de segmentacao no console
+        voxels_found = int(binary_mask.sum())
+        print(f"[{self.name}] t_otsu={t_otsu:.1f} | "
+              f"pixels_inside range: [{pixels_inside.min():.1f}, {pixels_inside.max():.1f}] | "
+              f"voxels segmentados: {voxels_found}")
+
+        coords = np.argwhere(self.binary)
         if len(coords) > 0:
             zmin, ymin, xmin = coords.min(axis=0)
             zmax, ymax, xmax = coords.max(axis=0) + 1
@@ -52,11 +129,18 @@ class VolumeProcessor:
             zmax = min(vol.shape[0], zmax + margin)
             ymax = min(vol.shape[1], ymax + margin)
             xmax = min(vol.shape[2], xmax + margin)
+
             vol = vol[zmin:zmax, ymin:ymax, xmin:xmax]
+            self.binary = self.binary[zmin:zmax, ymin:ymax, xmin:xmax]
+
         self.volume = vol
-        return vol
 
     def to_imagedata(self):
+        """
+        Converte volume (shape: nz, ny, nx) para pv.ImageData.
+        Convencao: flatten('C') com dimensions=(nx,ny,nz) mapeia
+        [iz,iy,ix] -> posicao (ix*sx, iy*sy, iz*sz) no espaco PyVista.
+        """
         grid = pv.ImageData()
         nz, ny, nx = self.volume.shape
         grid.dimensions = (nx, ny, nz)
@@ -64,29 +148,97 @@ class VolumeProcessor:
         grid.point_data["values"] = self.volume.flatten(order='C').astype(np.float32)
         return grid
 
-    def generate_isosurface(self, threshold=128, smooth_iter=30, decimate_ratio=0.5):
-        grid = self.to_imagedata()
-        iso = grid.contour(isosurfaces=[float(threshold)], scalars="values")
-        if smooth_iter > 0 and iso.n_points > 0:
-            iso = iso.smooth(n_iter=smooth_iter, relaxation_factor=0.1)
-        if 0 < decimate_ratio < 1 and iso.n_points > 0:
-            iso = iso.decimate(decimate_ratio)
+    def to_imagedata_binary(self):
+        """
+        Converte a mascara binaria para ImageData.
+        Usa a mesma convencao de to_imagedata().
+        O contour em 0.5 gera a superficie exata da mascara binaria.
+        """
+        grid = pv.ImageData()
+        nz, ny, nx = self.binary.shape
+        grid.dimensions = (nx, ny, nz)
+        grid.spacing = self.spacing
+        binary_float = self.binary.astype(np.float32)
+        grid.point_data["mask"] = binary_float.flatten(order='C')
+        return grid
+
+    def generate_isosurface(self):
+        # Gera isosuperficie a partir da mascara binaria (0.5 = borda exata)
+        # Isso e independente da intensidade dos pixels e sempre correto
+        grid = self.to_imagedata_binary()
+        iso = grid.contour(isosurfaces=[0.5], scalars="mask")
+        if SMOOTH_ITER > 0 and iso.n_points > 0:
+            iso = iso.smooth(n_iter=SMOOTH_ITER, relaxation_factor=0.1)
+        if 0 < DECIMATE_RATIO < 1 and iso.n_points > 0:
+            iso = iso.decimate(DECIMATE_RATIO)
         return iso
 
-    def generate_skeleton(self, threshold=128):
-        binary = self.volume > threshold
-        skel = morphology.skeletonize(binary)
-        return skel
+    def generate_skeleton(self):
+        """
+        Gera o esqueleto e converte para coordenadas 3D usando a MESMA
+        convencao de to_imagedata():
+          ponto[iz, iy, ix]  ->  (ix*sx, iy*sy, iz*sz)
+        """
+        # Sem erosao: raizes tem ramos finos que sao destruidos pelo ball(1)
+        # Apenas remove objetos minusculos isolados
+        binary_clean = morphology.remove_small_objects(
+            self.binary > 0, min_size=50
+        )
+        skel = morphology.skeletonize(binary_clean)
 
-    def compute_metrics(self, threshold=128):
+        # argwhere retorna (N, 3) com colunas [iz, iy, ix]
+        coords_zyx = np.argwhere(skel)
+        if len(coords_zyx) == 0:
+            return pv.PolyData(), skel
+
+        sx, sy, sz = self.spacing
+
+        # MESMA convencao do ImageData: (ix*sx, iy*sy, iz*sz)
+        coords_3d = np.column_stack([
+            coords_zyx[:, 2] * sx,   # ix -> posicao X
+            coords_zyx[:, 1] * sy,   # iy -> posicao Y
+            coords_zyx[:, 0] * sz,   # iz -> posicao Z
+        ]).astype(float)
+
+        n_pts = len(coords_3d)
+
+        # Dicionario de lookup por (ix, iy, iz) para montar arestas
+        coord_to_idx = {}
+        for i in range(n_pts):
+            ix = int(coords_zyx[i, 2])
+            iy = int(coords_zyx[i, 1])
+            iz = int(coords_zyx[i, 0])
+            coord_to_idx[(ix, iy, iz)] = i
+
+        offsets = [(dx, dy, dz)
+                   for dx in (-1, 0, 1)
+                   for dy in (-1, 0, 1)
+                   for dz in (-1, 0, 1)
+                   if not (dx == 0 and dy == 0 and dz == 0)]
+
+        lines = []
+        for i in range(n_pts):
+            ix = int(coords_zyx[i, 2])
+            iy = int(coords_zyx[i, 1])
+            iz = int(coords_zyx[i, 0])
+            for dx, dy, dz in offsets:
+                j = coord_to_idx.get((ix + dx, iy + dy, iz + dz))
+                if j is not None and j > i:
+                    lines.append([2, i, j])
+
+        cloud = pv.PolyData(coords_3d)
+        if lines:
+            cloud.lines = np.hstack(lines)
+        return cloud, skel
+
+    def compute_metrics(self):
         metrics = {}
-        vol_spacing = np.prod(self.spacing)
-        binary = self.volume > threshold
+        binary = self.binary > 0
         voxel_count = int(np.sum(binary))
         metrics['volume_voxels'] = voxel_count
-        metrics['volume_mm3'] = float(voxel_count * vol_spacing)
+        metrics['volume_mm3'] = float(voxel_count * np.prod(self.spacing))
 
-        iso = self.generate_isosurface(threshold=threshold, smooth_iter=10, decimate_ratio=0.3)
+        iso = self.generate_isosurface()
         metrics['surface_area'] = float(iso.area) if iso.n_points > 0 else 0.0
 
         V = metrics['volume_mm3']
@@ -99,29 +251,27 @@ class VolumeProcessor:
             centered = coords - center
             inertia = centered.T @ centered / len(coords)
             eigenvalues = np.sort(np.linalg.eigvalsh(inertia))[::-1]
-            if eigenvalues[0] > 0:
-                metrics['eccentricity'] = float(np.sqrt(1 - eigenvalues[2] / eigenvalues[0]))
-            else:
-                metrics['eccentricity'] = 0.0
+            metrics['eccentricity'] = float(
+                np.sqrt(1 - eigenvalues[2] / eigenvalues[0])
+            ) if eigenvalues[0] > 0 else 0.0
         else:
             metrics['eccentricity'] = 0.0
 
-        skel = self.generate_skeleton(threshold)
+        _, skel = self.generate_skeleton()
         skel_points = np.argwhere(skel)
         metrics['skeleton_total_length'] = int(len(skel_points))
-
         if len(skel_points) > 0:
             kernel = np.ones((3, 3, 3), dtype=int)
             kernel[1, 1, 1] = 0
-            neighbors = ndimage.convolve(skel.astype(int), kernel, mode='constant', cval=0)
+            neighbors = ndimage.convolve(
+                skel.astype(int), kernel, mode='constant', cval=0
+            )
             neighbor_count = neighbors[skel > 0]
-            endpoints = int(np.sum(neighbor_count == 1))
-            branch_points = int(np.sum(neighbor_count >= 3))
-            regular_points = int(np.sum(neighbor_count == 2))
-            metrics['skeleton_endpoints'] = endpoints
-            metrics['skeleton_branch_points'] = branch_points
-            metrics['skeleton_regular_points'] = regular_points
-            n_branches = max(1, endpoints + branch_points - 1)
+            metrics['skeleton_endpoints'] = int(np.sum(neighbor_count == 1))
+            metrics['skeleton_branch_points'] = int(np.sum(neighbor_count >= 3))
+            metrics['skeleton_regular_points'] = int(np.sum(neighbor_count == 2))
+            n_branches = max(1, (metrics['skeleton_endpoints']
+                                 + metrics['skeleton_branch_points'] - 1))
             metrics['skeleton_num_branches'] = n_branches
             metrics['skeleton_tortuosity'] = float(len(skel_points) / n_branches)
         else:
@@ -130,7 +280,6 @@ class VolumeProcessor:
             metrics['skeleton_regular_points'] = 0
             metrics['skeleton_num_branches'] = 0
             metrics['skeleton_tortuosity'] = 0.0
-
         return metrics
 
 
@@ -139,341 +288,188 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("3o Trabalho Pratico - Visao Computacional")
-        self.setMinimumSize(1000, 750)
-        self.processors = {}
-        self.current_root = None
+        self.setMinimumSize(700, 550)
+        self.procs = {}
         self._setup_ui()
+        self._auto_load()
 
     def _setup_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
-        main_layout = QHBoxLayout(central)
+        layout = QVBoxLayout(central)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setMinimumWidth(420)
-        scroll_widget = QWidget()
-        controls = QVBoxLayout(scroll_widget)
+        status_group = QGroupBox("Status")
+        status_layout = QVBoxLayout()
+        self.lbl_b0207 = QLabel("b0207: nao carregado")
+        self.lbl_b0309 = QLabel("b0309: nao carregado")
+        status_layout.addWidget(self.lbl_b0207)
+        status_layout.addWidget(self.lbl_b0309)
+        status_group.setLayout(status_layout)
+        layout.addWidget(status_group)
 
-        grp_load = QGroupBox("1. Carregamento de Volumes")
-        lay_load = QVBoxLayout()
-        self.btn_load_b0207 = QPushButton("Carregar b0207")
-        self.btn_load_b0207.clicked.connect(lambda: self._load_volume("b0207"))
-        lay_load.addWidget(self.btn_load_b0207)
-        self.btn_load_b0309 = QPushButton("Carregar b0309")
-        self.btn_load_b0309.clicked.connect(lambda: self._load_volume("b0309"))
-        lay_load.addWidget(self.btn_load_b0309)
-        self.lbl_status = QLabel("Nenhum volume carregado")
-        self.lbl_status.setWordWrap(True)
-        lay_load.addWidget(self.lbl_status)
-        grp_load.setLayout(lay_load)
-        controls.addWidget(grp_load)
+        ops_group = QGroupBox("Operacoes")
+        ops_layout = QVBoxLayout()
 
-        grp_sel = QGroupBox("2. Raiz Ativa")
-        lay_sel = QVBoxLayout()
-        self.combo_root = QComboBox()
-        self.combo_root.currentTextChanged.connect(self._on_root_changed)
-        lay_sel.addWidget(self.combo_root)
-        grp_sel.setLayout(lay_sel)
-        controls.addWidget(grp_sel)
+        self.btn_dvr = self._make_btn_menu("a) DVR (Direct Volume Rendering)",
+                                           self._show_dvr)
+        ops_layout.addWidget(self.btn_dvr)
 
-        grp_pre = QGroupBox("3. Pre-processamento")
-        lay_pre = QVBoxLayout()
-        lay_border = QHBoxLayout()
-        lay_border.addWidget(QLabel("Borda (px):"))
-        self.spin_border = QSpinBox()
-        self.spin_border.setRange(0, 50)
-        self.spin_border.setValue(10)
-        lay_border.addWidget(self.spin_border)
-        lay_pre.addLayout(lay_border)
-        lay_thresh = QHBoxLayout()
-        lay_thresh.addWidget(QLabel("Threshold fundo:"))
-        self.spin_thresh = QSpinBox()
-        self.spin_thresh.setRange(0, 255)
-        self.spin_thresh.setValue(15)
-        lay_thresh.addWidget(self.spin_thresh)
-        lay_pre.addLayout(lay_thresh)
-        self.btn_preprocess = QPushButton("Aplicar Pre-processamento")
-        self.btn_preprocess.clicked.connect(self._preprocess)
-        lay_pre.addWidget(self.btn_preprocess)
-        grp_pre.setLayout(lay_pre)
-        controls.addWidget(grp_pre)
+        self.btn_iso = self._make_btn_menu("b) Isosuperficie + Suavizacao + Decimacao",
+                                           self._show_isosurface)
+        ops_layout.addWidget(self.btn_iso)
 
-        grp_params = QGroupBox("4. Parametros Isosuperficie")
-        lay_params = QVBoxLayout()
-        lay_iso_val = QHBoxLayout()
-        lay_iso_val.addWidget(QLabel("Valor iso:"))
-        self.spin_iso_val = QSpinBox()
-        self.spin_iso_val.setRange(0, 255)
-        self.spin_iso_val.setValue(128)
-        lay_iso_val.addWidget(self.spin_iso_val)
-        lay_params.addLayout(lay_iso_val)
-        lay_smooth = QHBoxLayout()
-        lay_smooth.addWidget(QLabel("Suavizacao (iter):"))
-        self.spin_smooth = QSpinBox()
-        self.spin_smooth.setRange(0, 200)
-        self.spin_smooth.setValue(30)
-        lay_smooth.addWidget(self.spin_smooth)
-        lay_params.addLayout(lay_smooth)
-        lay_dec = QHBoxLayout()
-        lay_dec.addWidget(QLabel("Decimacao (0-0.99):"))
-        self.spin_dec = QDoubleSpinBox()
-        self.spin_dec.setRange(0.0, 0.99)
-        self.spin_dec.setValue(0.5)
-        self.spin_dec.setSingleStep(0.1)
-        lay_dec.addWidget(self.spin_dec)
-        lay_params.addLayout(lay_dec)
-        grp_params.setLayout(lay_params)
-        controls.addWidget(grp_params)
+        self.btn_skel = self._make_btn_menu("c) Esqueleto + Isosuperficie",
+                                            self._show_skeleton_combined)
+        ops_layout.addWidget(self.btn_skel)
 
-        grp_vis = QGroupBox("5. Visualizacoes")
-        lay_vis = QVBoxLayout()
-        self.btn_dvr = QPushButton("a) DVR (Direct Volume Rendering)")
-        self.btn_dvr.clicked.connect(self._show_dvr)
-        lay_vis.addWidget(self.btn_dvr)
-        self.btn_iso = QPushButton("b) Isosuperficie + Suavizacao + Decimacao")
-        self.btn_iso.clicked.connect(self._show_isosurface)
-        lay_vis.addWidget(self.btn_iso)
-        self.btn_skel = QPushButton("c) Esqueleto + Isosuperficie")
-        self.btn_skel.clicked.connect(self._show_skeleton_combined)
-        lay_vis.addWidget(self.btn_skel)
-        self.btn_split = QPushButton("e) Janela Dividida (DVR + Iso sincronizada)")
-        self.btn_split.clicked.connect(self._show_split_view)
-        lay_vis.addWidget(self.btn_split)
-        grp_vis.setLayout(lay_vis)
-        controls.addWidget(grp_vis)
+        self.btn_metrics = self._make_btn_menu("d) Calcular Metricas",
+                                               self._compute_metrics)
+        ops_layout.addWidget(self.btn_metrics)
 
-        grp_met = QGroupBox("6. Metricas")
-        lay_met = QVBoxLayout()
-        self.btn_metrics = QPushButton("d) Calcular Metricas")
-        self.btn_metrics.clicked.connect(self._compute_metrics)
-        lay_met.addWidget(self.btn_metrics)
-        self.btn_compare = QPushButton("Comparar Ambas as Raizes")
-        self.btn_compare.clicked.connect(self._compare_metrics)
-        lay_met.addWidget(self.btn_compare)
-        grp_met.setLayout(lay_met)
-        controls.addWidget(grp_met)
+        self.btn_split = self._make_btn_menu("e) Janela Dividida (DVR + Iso sincronizada)",
+                                             self._show_split_view)
+        ops_layout.addWidget(self.btn_split)
 
-        controls.addStretch()
-        scroll.setWidget(scroll_widget)
-        main_layout.addWidget(scroll)
+        self.btn_pre = QPushButton("Reaplicar Pre-processamento")
+        self.btn_pre.clicked.connect(self._reprerocess)
+        ops_layout.addWidget(self.btn_pre)
 
-        right_panel = QVBoxLayout()
-        right_panel.addWidget(QLabel("Resultados e Metricas:"))
-        self.txt_metrics = QTextEdit()
-        self.txt_metrics.setReadOnly(True)
-        self.txt_metrics.setMinimumWidth(450)
-        right_panel.addWidget(self.txt_metrics)
-        main_layout.addLayout(right_panel, 1)
+        ops_group.setLayout(ops_layout)
+        layout.addWidget(ops_group)
 
-    def _get_base_dir(self):
+        results_group = QGroupBox("Resultados / Metricas / Relatorio")
+        results_layout = QVBoxLayout()
+        self.txt_output = QTextEdit()
+        self.txt_output.setReadOnly(True)
+        results_layout.addWidget(self.txt_output)
+        results_group.setLayout(results_layout)
+        layout.addWidget(results_group, 1)
+
+    def _make_btn_menu(self, text, handler):
+        btn = QPushButton(text)
+        menu = QMenu(btn)
+        menu.addAction("b0207", lambda: handler("b0207"))
+        menu.addAction("b0309", lambda: handler("b0309"))
+        btn.setMenu(menu)
+        return btn
+
+    def _base_dir(self):
         return os.path.dirname(os.path.abspath(__file__))
 
-    def _load_volume(self, root_name):
-        folder = os.path.join(self._get_base_dir(), root_name)
-        if not os.path.isdir(folder):
-            folder = QFileDialog.getExistingDirectory(self, f"Selecionar pasta {root_name}")
-            if not folder:
-                return
-        self.lbl_status.setText(f"Carregando {root_name}...")
-        QApplication.processEvents()
-        try:
-            proc = VolumeProcessor()
-            proc.load(folder)
-            self.processors[root_name] = proc
-            if self.combo_root.findText(root_name) == -1:
-                self.combo_root.addItem(root_name)
-            self.combo_root.setCurrentText(root_name)
-            self.current_root = root_name
-            shape = proc.volume.shape
-            self.lbl_status.setText(f"{root_name} carregado: {shape[0]} fatias, {shape[1]}x{shape[2]}")
-        except Exception as e:
-            QMessageBox.critical(self, "Erro", f"Erro ao carregar volume:\n{e}")
+    def _auto_load(self):
+        for name in ["b0207", "b0309"]:
+            folder = os.path.join(self._base_dir(), name)
+            if not os.path.isdir(folder):
+                continue
+            try:
+                proc = VolumeProcessor()
+                proc.load(folder)
+                proc.preprocess()
+                self.procs[name] = proc
+            except Exception as e:
+                self.txt_output.append(f"Erro ao carregar {name}: {e}")
+        self._update_status()
 
-    def _get_processor(self):
-        if not self.current_root or self.current_root not in self.processors:
-            QMessageBox.warning(self, "Aviso", "Carregue um volume primeiro!")
-            return None
-        return self.processors[self.current_root]
+    def _update_status(self):
+        for name in ["b0207", "b0309"]:
+            lbl = self.lbl_b0207 if name == "b0207" else self.lbl_b0309
+            if name in self.procs:
+                s = self.procs[name].volume.shape
+                lbl.setText(f"{name}: {s[0]} fatias, {s[1]}x{s[2]} voxels [OK]")
+                lbl.setStyleSheet("color: green")
+            else:
+                lbl.setText(f"{name}: nao encontrado")
+                lbl.setStyleSheet("color: red")
 
-    def _on_root_changed(self, text):
-        if text and text in self.processors:
-            self.current_root = text
-            proc = self.processors[text]
-            shape = proc.volume.shape
-            self.lbl_status.setText(f"{text}: {shape[0]} fatias, {shape[1]}x{shape[2]}")
+    def _reprerocess(self):
+        for name, proc in self.procs.items():
+            proc.preprocess()
+        self._update_status()
+        self.txt_output.append("Pre-processamento reaplicado em ambas as raizes.")
 
-    def _preprocess(self):
-        proc = self._get_processor()
+    def _show_dvr(self, name):
+        proc = self.procs.get(name)
         if proc is None:
             return
-        border = self.spin_border.value()
-        thresh = self.spin_thresh.value()
-        proc.preprocess(border_px=border, threshold=thresh)
-        shape = proc.volume.shape
-        self.lbl_status.setText(f"Pre-processado: {shape[0]} fatias, {shape[1]}x{shape[2]}")
-        QMessageBox.information(self, "Pre-processamento",
-                                f"Volume pre-processado com sucesso!\n"
-                                f"Nova dimensao: {shape[0]} x {shape[1]} x {shape[2]}")
-
-    def _show_dvr(self):
-        proc = self._get_processor()
-        if proc is None:
-            return
+        # DVR do volume mascarado: raiz = pixels escuros
+        # Opacity invertida: pixels escuros (raiz) = opacos, claros = transparentes
         grid = proc.to_imagedata()
-        pl = pv.Plotter(title=f"DVR - {proc.name}")
-        pl.add_volume(grid, scalars="values", opacity="linear", shade=False,
-                      cmap="viridis")
-        pl.add_text(f"DVR - {proc.name}", font_size=10)
+        pl = pv.Plotter(title=f"DVR - {name}")
+        pl.add_volume(grid, scalars="values", opacity="linear_r",
+                      shade=True, cmap="bone_r",
+                      clim=[0, int(proc.volume.max())])
         pl.show()
 
-    def _show_isosurface(self):
-        proc = self._get_processor()
+    def _show_isosurface(self, name):
+        proc = self.procs.get(name)
         if proc is None:
             return
-        iso_val = self.spin_iso_val.value()
-        smooth = self.spin_smooth.value()
-        dec = self.spin_dec.value()
-        self.lbl_status.setText("Gerando isosuperficie...")
-        QApplication.processEvents()
-        iso = proc.generate_isosurface(threshold=iso_val, smooth_iter=smooth,
-                                       decimate_ratio=dec)
-        self.lbl_status.setText(f"Isosuperficie gerada: {iso.n_points} pontos, {iso.n_faces} faces")
-        pl = pv.Plotter(title=f"Isosuperficie - {proc.name}")
+        iso = proc.generate_isosurface()
+        pl = pv.Plotter(title=f"Isosuperficie - {name}")
         pl.add_mesh(iso, color="tan", smooth_shading=True, show_edges=False)
-        pl.add_text(f"Isosuperficie - {proc.name}\n{iso.n_points} pts, {iso.n_faces} faces",
-                    font_size=10)
         pl.show()
 
-    def _show_skeleton_combined(self):
-        proc = self._get_processor()
+    def _show_skeleton_combined(self, name):
+        proc = self.procs.get(name)
         if proc is None:
             return
-        iso_val = self.spin_iso_val.value()
-        self.lbl_status.setText("Gerando esqueleto + isosuperficie...")
-        QApplication.processEvents()
-        iso = proc.generate_isosurface(threshold=iso_val, smooth_iter=20,
-                                       decimate_ratio=0.5)
-        skel = proc.generate_skeleton(threshold=iso_val)
-        skel_points = np.argwhere(skel).astype(float)
-        pl = pv.Plotter(title=f"Esqueleto + Iso - {proc.name}")
+        iso = proc.generate_isosurface()
+        skel_poly, _ = proc.generate_skeleton()
+        pl = pv.Plotter(title=f"Esqueleto + Iso - {name}")
         pl.add_mesh(iso, color="tan", opacity=0.3, smooth_shading=True)
-        if len(skel_points) > 0:
-            skel_cloud = pv.PolyData(skel_points)
-            pl.add_mesh(skel_cloud, color="red", point_size=2,
-                        render_points_as_spheres=True)
-        pl.add_text(f"Esqueleto + Iso - {proc.name}\n{len(skel_points)} pts esqueleto",
-                    font_size=10)
-        self.lbl_status.setText(f"Esqueleto: {len(skel_points)} pontos")
+        if skel_poly.n_points > 0:
+            if skel_poly.n_lines > 0:
+                pl.add_mesh(skel_poly, color="blue", line_width=2)
+            else:
+                pl.add_mesh(skel_poly, color="blue", point_size=5,
+                            render_points_as_spheres=True)
         pl.show()
 
-    def _show_split_view(self):
-        proc = self._get_processor()
+    def _show_split_view(self, name):
+        proc = self.procs.get(name)
         if proc is None:
             return
-        iso_val = self.spin_iso_val.value()
-        self.lbl_status.setText("Gerando janela dividida...")
-        QApplication.processEvents()
         grid = proc.to_imagedata()
-        iso = proc.generate_isosurface(threshold=iso_val)
+        iso = proc.generate_isosurface()
         pl = pv.Plotter(shape=(1, 2), border=False,
-                        title=f"DVR vs Iso - {proc.name}")
+                        title=f"DVR vs Iso - {name}")
         pl.subplot(0, 0)
-        pl.add_text("DVR", font_size=12, position='upper_left')
-        pl.add_volume(grid, scalars="values", opacity="linear", shade=False,
-                      cmap="viridis")
+        pl.add_text("DVR", font_size=12)
+        pl.add_volume(grid, scalars="values", opacity="linear_r",
+                      shade=True, cmap="bone_r",
+                      clim=[0, int(proc.volume.max())])
         pl.subplot(0, 1)
-        pl.add_text("Isosuperficie", font_size=12, position='upper_left')
+        pl.add_text("Isosuperficie", font_size=12)
         pl.add_mesh(iso, color="tan", smooth_shading=True)
         pl.link_views()
-        self.lbl_status.setText("Janela dividida aberta")
         pl.show()
 
-    def _compute_metrics(self):
-        proc = self._get_processor()
+    def _compute_metrics(self, name):
+        proc = self.procs.get(name)
         if proc is None:
             return
-        self.lbl_status.setText("Calculando metricas... aguarde.")
+        self.txt_output.append(f"--- Calculando metricas: {name} ---")
         QApplication.processEvents()
-        iso_val = self.spin_iso_val.value()
-        try:
-            metrics = proc.compute_metrics(threshold=iso_val)
-        except Exception as e:
-            QMessageBox.critical(self, "Erro", f"Erro ao calcular metricas:\n{e}")
-            return
-        text = f"=== Metricas: {proc.name} ===\n\n"
-        text += f"Volume (voxels):              {metrics['volume_voxels']}\n"
-        text += f"Volume (mm3):                 {metrics['volume_mm3']:.2f}\n"
-        text += f"Area de Superficie:           {metrics['surface_area']:.2f}\n"
-        text += f"Compacidade (36piV2/A3):     {metrics['compactness']:.6f}\n"
-        text += f"Excentricidade:               {metrics['eccentricity']:.6f}\n"
+        m = proc.compute_metrics()
+        text = f"\n=== Metricas: {name} ===\n"
+        text += f"Volume (voxels):              {m['volume_voxels']}\n"
+        text += f"Volume (mm3):                 {m['volume_mm3']:.2f}\n"
+        text += f"Area de Superficie:           {m['surface_area']:.2f}\n"
+        text += f"Compacidade (36pi*V^2/A^3):   {m['compactness']:.4f}\n"
+        text += f"Excentricidade:               {m['eccentricity']:.4f}\n"
         text += f"\n--- Metricas de Esqueleto ---\n"
-        text += f"Comprimento total (voxels):   {metrics['skeleton_total_length']}\n"
-        text += f"N endpoints:                  {metrics['skeleton_endpoints']}\n"
-        text += f"N pontos de ramificacao:      {metrics['skeleton_branch_points']}\n"
-        text += f"N pontos regulares:           {metrics['skeleton_regular_points']}\n"
-        text += f"N de ramos (estimado):        {metrics['skeleton_num_branches']}\n"
-        text += f"Tortuosidade media:           {metrics['skeleton_tortuosity']:.4f}\n"
-        self.txt_metrics.setText(text)
-        self.lbl_status.setText(f"Metricas de {proc.name} calculadas.")
-
-    def _compare_metrics(self):
-        if len(self.processors) < 2:
-            QMessageBox.warning(self, "Aviso",
-                                "Carregue ambas as raizes (b0207 e b0309) para comparar!")
-            return
-        self.lbl_status.setText("Calculando metricas para comparacao...")
-        QApplication.processEvents()
-        iso_val = self.spin_iso_val.value()
-        names = sorted(self.processors.keys())
-        all_metrics = {}
-        for name in names:
-            proc = self.processors[name]
-            all_metrics[name] = proc.compute_metrics(threshold=iso_val)
-
-        text = "=== Comparacao entre Raizes ===\n\n"
-        header = f"{'Metrica':<32} {names[0]:>15} {names[1]:>15}\n"
-        text += header
-        text += "-" * 64 + "\n"
-        keys_labels = [
-            ('volume_voxels', 'Volume (voxels)'),
-            ('volume_mm3', 'Volume (mm3)'),
-            ('surface_area', 'Area superficie'),
-            ('compactness', 'Compacidade'),
-            ('eccentricity', 'Excentricidade'),
-            ('skeleton_total_length', 'Esq. comprimento'),
-            ('skeleton_endpoints', 'Esq. endpoints'),
-            ('skeleton_branch_points', 'Esq. ramificacoes'),
-            ('skeleton_num_branches', 'Esq. n.ramos'),
-            ('skeleton_tortuosity', 'Esq. tortuosidade'),
-        ]
-        for key, label in keys_labels:
-            v0 = all_metrics[names[0]][key]
-            v1 = all_metrics[names[1]][key]
-            if isinstance(v0, float):
-                text += f"{label:<32} {v0:>15.4f} {v1:>15.4f}\n"
-            else:
-                text += f"{label:<32} {v0:>15} {v1:>15}\n"
-        text += "\n--- Analise ---\n\n"
-        m0, m1 = all_metrics[names[0]], all_metrics[names[1]]
-        if m0['volume_mm3'] > m1['volume_mm3']:
-            bigger, smaller = names[0], names[1]
-        else:
-            bigger, smaller = names[1], names[0]
-        text += f"- {bigger} possui maior volume que {smaller}.\n"
-        if m0['compactness'] > m1['compactness']:
-            text += f"- {names[0]} e mais compacto (mais esferico).\n"
-        else:
-            text += f"- {names[1]} e mais compacto (mais esferico).\n"
-        if m0['eccentricity'] > m1['eccentricity']:
-            text += f"- {names[0]} e mais alongado (maior excentricidade).\n"
-        else:
-            text += f"- {names[1]} e mais alongado (maior excentricidade).\n"
-        text += f"- {bigger} tem maior complexidade esqueletica "
-        text += f"({all_metrics[bigger]['skeleton_total_length']} voxels vs "
-        text += f"{all_metrics[smaller]['skeleton_total_length']} voxels).\n"
-        self.txt_metrics.setText(text)
-        self.lbl_status.setText("Comparacao concluida.")
+        text += f"Comprimento total (voxels):   {m['skeleton_total_length']}\n"
+        text += f"Endpoints:                    {m['skeleton_endpoints']}\n"
+        text += f"Pontos de ramificacao:        {m['skeleton_branch_points']}\n"
+        text += f"Pontos regulares:             {m['skeleton_regular_points']}\n"
+        text += f"Ramos (estimado):             {m['skeleton_num_branches']}\n"
+        text += f"Tortuosidade media:           {m['skeleton_tortuosity']:.4f}\n"
+        self.txt_output.append(text)
+        if len(self.procs) == 2:
+            other = "b0309" if name == "b0207" else "b0207"
+            if other in self.procs:
+                self.txt_output.append(f"\n(Use 'd) Calcular Metricas' -> '{other}' "
+                                       f"para comparar as duas raizes.)")
 
 
 def main():
